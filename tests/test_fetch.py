@@ -236,3 +236,43 @@ def test_fetch_persists_ci_status(git_sandbox, fake_gh_on_path, isolated_state):
     assert branches["broken"]["ci"] == "fail"
     assert branches["running"]["ci"] == "pending"
     assert branches["empty"]["ci"] == "none"
+
+
+def _empty_pr_list(fixture_dir):
+    fields = "number,headRefName,baseRefName,state,author,title,statusCheckRollup,isDraft"
+    _write_json_fixture(fixture_dir, ["pr", "list", "--state", "open", "--limit", "1000", "--json", fields], [])
+
+
+def _recorded_git_fetches(monkeypatch):
+    calls = []
+    real = subprocess.run
+
+    def spy(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:2] == ["git", "fetch"]:
+            calls.append(cmd)
+        return real(cmd, *a, **kw)
+
+    monkeypatch.setattr(pr.subprocess, "run", spy)
+    return calls
+
+
+def test_fetch_prunes_only_when_asked(git_sandbox, fake_gh_on_path, isolated_state, monkeypatch):
+    _set_login(fake_gh_on_path, "alice")
+    _empty_pr_list(fake_gh_on_path)
+    calls = _recorded_git_fetches(monkeypatch)
+
+    pr.main(["fetch"])
+    pr.main(["fetch", "--prune"])
+
+    assert calls == [["git", "fetch", "--all"], ["git", "fetch", "--all", "--prune"]]
+
+
+def test_sync_is_an_alias_for_fetch(git_sandbox, fake_gh_on_path, isolated_state, monkeypatch):
+    _set_login(fake_gh_on_path, "alice")
+    _empty_pr_list(fake_gh_on_path)
+    calls = _recorded_git_fetches(monkeypatch)
+
+    pr.main(["sync"])
+    pr.main(["sync", "--prune"])
+
+    assert calls == [["git", "fetch", "--all"], ["git", "fetch", "--all", "--prune"]]

@@ -317,9 +317,9 @@ def cmd_branch(args):
     print(f"branch {args.name} tracked (dep: {dep or '<default>'})")
 
 
-def _do_fetch(state: dict, rs: dict):
+def _do_fetch(state: dict, rs: dict, prune: bool = False):
     print("fetching git refs…", file=sys.stderr)
-    git("fetch", "--all", "--prune", capture=False)
+    git("fetch", "--all", *(["--prune"] if prune else []), capture=False)
     db = default_branch()
 
     print("listing open PRs…", file=sys.stderr)
@@ -401,8 +401,88 @@ def cmd_fetch(args):
     state = load_state()
     tree = current_tree()
     rs = tree_state(state, tree)
-    _do_fetch(state, rs)
+    _do_fetch(state, rs, prune=args.prune)
     save_state(state)
+
+
+def _branch_pr_states(branches: list[str]) -> dict[str, tuple[int, str]]:
+    """Map each branch that has a PR to (number, STATE), preferring an open PR.
+    Branches with no PR are omitted; a failed lookup is reported and omitted."""
+    fields = ["number", "state"]
+    found = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(branches) or 1)) as ex:
+        futures = {ex.submit(gh_json, ["pr", "view", b], fields): b for b in branches}
+        for fut in as_completed(futures):
+            name = futures[fut]
+            try:
+                data = fut.result()
+            except CmdError as e:
+                if "no pull requests found" not in str(e):
+                    print(f"pr: warning: gh pr view {name}: {e}", file=sys.stderr)
+                continue
+            if not isinstance(data, dict):
+                raise CmdError(f"gh pr view returned non-dict: {data!r}")
+            require_keys(data, fields, "gh pr view")
+            found[name] = (int(data["number"]), str(data["state"]).upper())
+    return found
+
+
+def cmd_clean(args):
+    state = load_state()
+    tree = current_tree()
+    rs = tree_state(state, tree)
+    db = default_branch()
+    cur = current_branch()
+    dry = args.dry_run
+
+    print("fetching git refs…", file=sys.stderr)
+    git("fetch", "--quiet", "--prune", "origin", capture=False)
+    refs_out = git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin")
+    known = set(refs_out.splitlines()) if refs_out else set()
+    local = sorted(r[len("refs/heads/"):] for r in known if r.startswith("refs/heads/"))
+    candidates = [b for b in local if b != db]
+
+    if candidates:
+        print(f"checking {len(candidates)} local branch(es) on GitHub…", file=sys.stderr)
+    pr_states = _branch_pr_states(candidates)
+
+    changed = False
+    for name in candidates:
+        if name not in pr_states:
+            continue
+        num, st = pr_states[name]
+        if st == "OPEN":
+            continue
+        reason = f"PR #{num} {st.lower()}"
+        if name == cur:
+            print(f"pr: skipping {name} ({reason}): it is checked out", file=sys.stderr)
+            continue
+        if st != "MERGED" and not args.force and not _is_ancestor(name, f"origin/{db}"):
+            print(f"pr: keeping {name} ({reason}): it has commits not on origin/{db}; "
+                  "pass --force to delete it anyway", file=sys.stderr)
+            continue
+        if not dry:
+            try:
+                git("branch", "-D", name)
+            except CmdError as e:
+                print(f"pr: warning: could not delete {name}: {e}", file=sys.stderr)
+                continue
+            known.discard(f"refs/heads/{name}")
+        rs["branches"].pop(name, None)
+        changed = True
+        print(f"{'would delete' if dry else 'deleted'} branch {name} ({reason})")
+
+    for name in list(rs["branches"]):
+        if f"refs/heads/{name}" in known or f"refs/remotes/origin/{name}" in known:
+            continue
+        del rs["branches"][name]
+        changed = True
+        print(f"{'would remove' if dry else 'removed'} entry {name} (no local or remote branch)")
+
+    if not changed:
+        print("nothing to clean")
+    elif not dry:
+        save_state(state)
 
 
 def _format_title(message: str, dep_pr: int | None) -> str:
@@ -1390,15 +1470,46 @@ def _interactive_prompt(branch: str, parent: str, review_text: str) -> str:
     return (
         f"I have just had branch `{branch}` reviewed against `origin/{parent}` and the findings "
         "are listed below. I want to work through them with you one round at a time.\n\n"
-        "Keep a numbered checklist of the open findings. Number them 1, 2, 3, ... once, in "
+        "Keep a numbered checklist of the findings. Number them 1, 2, 3, ... once, in "
         "the order given below, and keep those numbers for the whole session: never "
         "renumber, switch to letters, or reuse a number. A new finding gets the next unused "
-        "number. Whenever you list the checklist, give each item as its number, a short "
-        "parenthesised reminder of the issue (file or symbol plus a few words), and its "
-        "state, for example:\n"
-        "  3. (PZStateDelta stale comment) awaiting your decision\n"
-        "  7. (parse_ts rejects Z suffix) fixed\n"
-        "I will refer to findings by these numbers, so they must not change.\n\n"
+        "number. I will refer to findings by these numbers, so they must not change.\n\n"
+        "Assume I cannot see the original review text: the terminal hides most of it. The "
+        "checklist must therefore carry enough detail for me to act on each item without "
+        "asking you for more, while using as little screen space as possible. Whenever "
+        "you list it, write exactly one line per item, with no blank lines between items "
+        "and no manual wrapping at 80 columns or anywhere else (the terminal wraps long "
+        "lines itself): the number, a short parenthesised reminder (file or symbol plus a "
+        "few words), the state, and then, for an item that is still open, a colon and its "
+        "explanation in one or two sentences on the same line: file and line, what is "
+        "wrong and how it fails, your confidence. No labels, sub-bullets or headings. A "
+        "fixed or dismissed item ends after its state. For example:\n"
+        "3. (PZStateDelta stale comment) awaiting your decision: src/state.rs:120 still "
+        "lists the old field order above PZStateDelta, so a reader indexing by it picks "
+        "the wrong field; high confidence.\n"
+        "7. (parse_ts rejects Z suffix) fixed\n"
+        "Whenever we discuss a finding, or you ask me to decide something about it, repeat "
+        "that finding's explanation right there, so it sits above your question rather "
+        "than far up the scrollback.\n\n"
+        "When I ask for a summary of the findings and responses, start it with a single "
+        f"short title line such as `Review responses: {branch}`, then write it like an "
+        "email reply with the responses interleaved: for each finding, a one- or two-line "
+        "summary of the finding quoted with a `> ` prefix on each of its lines, then a "
+        "blank line, then an unquoted description of the response. The summary is for "
+        "the next reviewer, who sees only the current code, so leave out every finding "
+        "that was fixed, however it was fixed. Include only what was not fixed: "
+        "deliberately left as is (and why), deferred to a follow-up, or still open. If "
+        "nothing qualifies, say so in one line under the title. For example:\n"
+        f"Review responses: {branch}\n\n"
+        "> 3. (PZStateDelta stale comment) The comment above PZStateDelta still describes "
+        "the old field order.\n\n"
+        "Not changed: the struct is replaced in the next PR, which rewrites the comment "
+        "with it.\n\n"
+        "Keep the numbers from the checklist and do not add any other headings. In this "
+        "summary, do not wrap or break lines: each quoted summary and each response is "
+        "one line, however long, broken only by the blank lines shown. After writing the "
+        "summary, also copy exactly that text to the clipboard by piping it to `pbcopy`, "
+        "and say that you have done so.\n\n"
         "Each round I will fix or answer some of the findings myself and then ask you to "
         "re-check. When I do:\n"
         f"1. Re-read the current changes with `{diff_cmd}` (uncommitted edits included) and "
@@ -1697,7 +1808,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--dep", help="explicit dep branch (overrides state)")
     c.add_argument("--ready", action="store_true", help="create as ready (default is draft)")
 
-    sub.add_parser("fetch", help="refresh PR state from GitHub")
+    cl = sub.add_parser("clean", help="delete local branches whose PR is merged or closed, and drop state entries for branches that no longer exist")
+    cl.add_argument("-n", "--dry-run", action="store_true", help="only report what would be deleted")
+    cl.add_argument("-f", "--force", action="store_true", help="also delete branches of closed (unmerged) PRs whose commits are not on the default branch")
+
+    f = sub.add_parser("fetch", aliases=["sync"], help="refresh PR state from GitHub")
+    f.add_argument("--prune", action="store_true", help="also pass --prune to git fetch, dropping stale remote-tracking refs")
 
     t = sub.add_parser("target", help="retarget current branch's PR to a different dep")
     t.add_argument("branch", nargs="?")
@@ -1788,6 +1904,8 @@ def main(argv: list[str] | None = None):
         "branch": cmd_branch,
         "create": cmd_create,
         "fetch": cmd_fetch,
+        "sync": cmd_fetch,
+        "clean": cmd_clean,
         "target": cmd_target,
         "split": cmd_split,
         "rebase": cmd_rebase,

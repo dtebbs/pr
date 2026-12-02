@@ -154,6 +154,15 @@ def test_interactive_with_show_uses_stored_review(git_sandbox, isolated_state, c
     assert "numbered checklist" in prompt and "new bugs" in prompt
     assert "never renumber, switch to letters, or reuse a number" in prompt
     assert "3. (PZStateDelta stale comment) awaiting your decision" in prompt
+    assert "Assume I cannot see the original review text" in prompt
+    assert "exactly one line per item, with no blank lines between items" in prompt
+    assert "awaiting your decision: src/state.rs:120 still lists the old field order" in prompt
+    assert "Review responses: b\n\n> 3. (PZStateDelta stale comment)" in prompt
+    assert "leave out every finding that was fixed, however it was fixed" in prompt
+    assert "Not changed: the struct is replaced in the next PR" in prompt
+    assert "do not wrap or break lines" in prompt
+    assert "quoted with a `> ` prefix" in prompt
+    assert "piping it to `pbcopy`" in prompt
     assert prompt.endswith("Findings:\n- f:1 wrong\n")
     out, err = capfd.readouterr()
     assert "- f:1 wrong" not in out
