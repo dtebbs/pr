@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import queue
@@ -16,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-STATE_PATH = Path.home() / ".pr.json"
+STATE_PATH = Path(os.environ.get("PR_STATE_PATH") or Path.home() / ".pr.json")
 STATE_VERSION = 1
 DEP_PREFIX_RE = re.compile(r"^\[dep #\d+\] ?")
 
@@ -78,6 +80,134 @@ def save_state(state: dict):
 
 def tree_state(state: dict, tree: str) -> dict:
     return state["trees"].setdefault(tree, {"branches": {}})
+
+
+STATE_LOCK_TIMEOUT = 30.0
+
+
+@contextlib.contextmanager
+def locked_state():
+    """Load the state under an exclusive lock, yield it, and save it on normal exit.
+
+    Concurrent read-modify-write cycles (e.g. `pr findings` calls issued in
+    parallel from an interactive review) would otherwise lose updates. The lock
+    file is created once and never deleted: deleting it would let a later
+    opener lock a different inode. flock releases on process exit, so a dead
+    holder leaves nothing behind."""
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_PATH.with_suffix(".json.lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        deadline = time.monotonic() + STATE_LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise CmdError(f"timed out waiting for lock on {STATE_PATH}")
+                time.sleep(0.05)
+        state = load_state()
+        yield state
+        save_state(state)
+    finally:
+        os.close(fd)
+
+
+REVIEW_STATES = ("in-progress", "changes-requested", "approved")
+FINDING_STATUSES = ("open", "fixed", "dismissed")
+FINDING_ID_RE = re.compile(r"^(.*):(\d+)$")
+
+
+def review_block(entry: dict) -> dict:
+    return entry.setdefault(
+        "review", {"state": None, "reviewed_head": None, "summary": "", "findings": []}
+    )
+
+
+def parse_finding_id(fid: str) -> tuple[str, int]:
+    m = FINDING_ID_RE.match(fid)
+    if not m:
+        raise CmdError(f"malformed finding id {fid!r}; expected <branch>:<number>")
+    return m.group(1), int(m.group(2))
+
+
+def next_finding_id(branch: str, findings: list[dict]) -> str:
+    """Highest existing number plus one; ids are never reused unless the newest is removed."""
+    highest = 0
+    for f in findings:
+        try:
+            _, n = parse_finding_id(f["id"])
+        except CmdError:
+            continue
+        highest = max(highest, n)
+    return f"{branch}:{highest + 1:03d}"
+
+
+def add_finding(branch: str, entry: dict, finding: str, *, file=None, line=None, severity=None, notes="") -> dict:
+    block = review_block(entry)
+    record = {
+        "id": next_finding_id(branch, block["findings"]),
+        "finding": finding,
+        "status": "open",
+        "notes": notes or "",
+    }
+    if file:
+        record["file"] = file
+    if line is not None:
+        record["line"] = int(line)
+    if severity:
+        record["severity"] = severity
+    block["findings"].append(record)
+    return record
+
+
+def find_finding(entry: dict, fid: str) -> dict:
+    for f in review_block(entry)["findings"]:
+        if f["id"] == fid:
+            return f
+    raise CmdError(f"no finding {fid}")
+
+
+def open_findings(entry: dict | None) -> list[dict]:
+    if not entry or "review" not in entry:
+        return []
+    return [f for f in entry["review"].get("findings", []) if f.get("status") == "open"]
+
+
+def finding_line(f: dict) -> str:
+    """One line per finding, compact enough for a checklist."""
+    where = f.get("file") or ""
+    if where and f.get("line") is not None:
+        where += f":{f['line']}"
+    parts = [f["id"], f"[{f['status']}]"]
+    if f.get("severity"):
+        parts.append(f"({f['severity']})")
+    if where:
+        parts.append(where)
+    text = " ".join(parts) + f" {f['finding']}"
+    if f.get("notes"):
+        text += f" -- {f['notes']}"
+    return text
+
+
+def review_cell(entry: dict, head: str | None) -> str:
+    """Short review status for the tree view, or '' when the branch has no review."""
+    block = entry.get("review")
+    if not block or not (block.get("state") or block.get("findings")):
+        return ""
+    n_open = len(open_findings(entry))
+    state = block.get("state")
+    if state == "approved":
+        text = "approved"
+    elif state == "in-progress":
+        text = f"wip {n_open} open"
+    else:
+        text = f"{n_open} open"
+    reviewed = block.get("reviewed_head")
+    if reviewed and head and reviewed != head:
+        text += " (stale)"
+    return text
 
 
 def current_branch() -> str:
@@ -173,7 +303,17 @@ def _color_rebase(rebase: str) -> str:
     return rebase
 
 
-def render_tree(visible: dict, db: str, rebase_fn, current: str | None = None) -> list[str]:
+def _color_review(cell: str) -> str:
+    if not cell:
+        return cell
+    if cell.endswith("(stale)"):
+        return _ansi(cell, _ANSI_GREY)
+    if cell == "approved":
+        return _ansi(cell, _ANSI_GREEN)
+    return _ansi(cell, _ANSI_YELLOW)
+
+
+def render_tree(visible: dict, db: str, rebase_fn, current: str | None = None, head_fn=None) -> list[str]:
     if not visible:
         return ["no open tracked branches"]
     children: dict[str, list[str]] = {}
@@ -195,6 +335,7 @@ def render_tree(visible: dict, db: str, rebase_fn, current: str | None = None) -
             "pr": fmt_pr(entry),
             "ci": entry.get("ci") or "none",
             "rebase": rebase,
+            "review": review_cell(entry, head_fn(name) if head_fn else None),
             "title": DEP_PREFIX_RE.sub("", entry.get("title") or ""),
         })
         kids = children.get(name, [])
@@ -221,7 +362,7 @@ def render_tree(visible: dict, db: str, rebase_fn, current: str | None = None) -
 
     all_rows = [r for _, rs in groups for r in rs]
     max_lead_name = max((len(r["lead"]) + len(r["name"]) for r in all_rows), default=0)
-    widths = {c: max((len(r[c]) for r in all_rows), default=0) for c in ("pr", "rebase")}
+    widths = {c: max((len(r[c]) for r in all_rows), default=0) for c in ("pr", "rebase", "review")}
 
     ci_glyphs = {"pass": "✓", "fail": "✗", "pending": "?"}
     ci_colors = {"pass": _ANSI_GREEN, "fail": _ANSI_RED, "pending": _ANSI_YELLOW}
@@ -235,6 +376,7 @@ def render_tree(visible: dict, db: str, rebase_fn, current: str | None = None) -
         pad_name = " " * (max_lead_name - len(r["lead"]) - len(r["name"]))
         pr_pad = " " * (widths["pr"] - len(r["pr"]))
         rebase_pad = " " * (widths["rebase"] - len(r["rebase"]))
+        review_pad = " " * (widths["review"] - len(r["review"]))
         if r["draft"]:
             # Draft PRs render as one uniformly greyed line, dropping the
             # per-cell colors so the whole row reads as muted.
@@ -244,6 +386,8 @@ def render_tree(visible: dict, db: str, rebase_fn, current: str | None = None) -
                 "  ", ci_glyphs.get(r["ci"], " "),
                 "  ", r["rebase"], rebase_pad,
             ]
+            if widths["review"]:
+                segs += ["  ", r["review"], review_pad]
             if r["title"]:
                 segs.append("  " + r["title"])
             return _ansi("".join(segs).rstrip(), _ANSI_GREY)
@@ -258,6 +402,8 @@ def render_tree(visible: dict, db: str, rebase_fn, current: str | None = None) -
         parts.append("  " + _ansi(r["pr"], _ANSI_YELLOW) + pr_pad)
         parts.append("  " + _ci_icon(r["ci"]))
         parts.append("  " + _color_rebase(r["rebase"]) + rebase_pad)
+        if widths["review"]:
+            parts.append("  " + _color_review(r["review"]) + review_pad)
         if r["title"]:
             parts.append("  " + r["title"])
         return "".join(parts).rstrip()
@@ -270,13 +416,21 @@ def render_tree(visible: dict, db: str, rebase_fn, current: str | None = None) -
     return lines
 
 
+def _origin_head(name: str) -> str | None:
+    try:
+        return git("rev-parse", f"refs/remotes/origin/{name}")
+    except CmdError:
+        return None
+
+
 def cmd_show(args):
-    state = load_state()
     tree = current_tree()
-    rs = tree_state(state, tree)
     if args.sync:
-        _do_fetch(state, rs)
-        save_state(state)
+        with locked_state() as state:
+            _do_fetch(state, tree_state(state, tree))
+    else:
+        state = load_state()
+    rs = tree_state(state, tree)
     if not rs["branches"]:
         print("no tracked branches")
         return
@@ -294,7 +448,7 @@ def cmd_show(args):
     except CmdError:
         cur = None
     rb = lambda name, dep: needs_rebase(name, dep, db)
-    for line in render_tree(visible, db, rb, current=cur):
+    for line in render_tree(visible, db, rb, current=cur, head_fn=_origin_head):
         print(line)
 
 
@@ -398,11 +552,9 @@ def _do_fetch(state: dict, rs: dict, prune: bool = False):
 
 
 def cmd_fetch(args):
-    state = load_state()
     tree = current_tree()
-    rs = tree_state(state, tree)
-    _do_fetch(state, rs, prune=args.prune)
-    save_state(state)
+    with locked_state() as state:
+        _do_fetch(state, tree_state(state, tree), prune=args.prune)
 
 
 def _branch_pr_states(branches: list[str]) -> dict[str, tuple[int, str]]:
@@ -778,6 +930,10 @@ def cmd_review(args):
     state = load_state()
     tree = current_tree()
     rs = tree_state(state, tree)
+    if args.interactive and branches[0] not in rs["branches"]:
+        die(f"branch {branches[0]} is not tracked, so its findings cannot be recorded (run `pr branch` or `pr create` first)")
+    if args.show and args.fresh:
+        die("--show and --fresh contradict each other")
     for i, branch in enumerate(branches):
         if i:
             print()
@@ -1334,14 +1490,19 @@ def _review_branch(state: dict, rs: dict, tree: str, branch: str, args):
     parent = (entry or {}).get("depends_on") or default_branch()
     pr_num = (entry or {}).get("pr")
 
+    if args.interactive and (args.show or (not args.fresh and open_findings(entry))):
+        if not args.show:
+            print(
+                f"resuming {len(open_findings(entry))} open finding(s) recorded for {branch} "
+                "(--fresh runs a new review first)",
+                file=sys.stderr,
+            )
+        _interactive_review(tree, branch, parent)
+        return
     if args.show:
         review_text = ((entry or {}).get("last_review") or "").strip()
         if not review_text:
-            if args.interactive:
-                die(f"no stored review for branch {branch}; run `pr review` first")
             print(f"no stored review for branch {branch}")
-        elif args.interactive:
-            _interactive_review(tree, branch, parent, review_text)
         else:
             print(review_text)
         return
@@ -1350,6 +1511,7 @@ def _review_branch(state: dict, rs: dict, tree: str, branch: str, args):
     # checkout — you can switch branches while it runs. The review skill fetches
     # it again with the same command; this copy only serves to skip empty diffs.
     if pr_num is not None:
+        git("fetch", "--quiet", "origin", branch, capture=False, check=False)
         diff = gh("pr", "diff", str(pr_num))
         # Report the PR's actual base on the server, which may differ from the
         # locally-tracked parent.
@@ -1374,8 +1536,23 @@ def _review_branch(state: dict, rs: dict, tree: str, branch: str, args):
     print(f"reviewing {source}", file=sys.stderr)
 
     prior_review = (entry or {}).get("last_review")
+    recorded = [f for f in ((entry or {}).get("review") or {}).get("findings", [])
+                if f.get("status") in ("open", "dismissed")]
     context_block = ""
-    if prior_review and prior_review.strip():
+    if recorded:
+        listing = "\n".join(finding_line(f) for f in recorded)
+        context_block = (
+            "Findings recorded against an earlier version of this branch are listed below "
+            "with their ids. Re-check each open one against the current diff and report it in "
+            "the JSON block described at the end: status \"fixed\" when the current code no "
+            "longer has the problem, \"open\" when it still does, with a short note saying why. "
+            "Do not describe a recorded finding again as a new finding. A dismissed finding was "
+            "deliberately left as is; do not report it again unless the code around it changed "
+            "in a way that reopens the question, in which case report it with its id and status "
+            "\"open\".\n\n"
+            f"Recorded findings:\n{listing}\n\n"
+        )
+    elif prior_review and prior_review.strip():
         context_block = (
             "A review of an earlier version of this branch is included below FOR "
             "CONTEXT ONLY. Do not respond to it, repeat it, or assume its findings "
@@ -1417,7 +1594,16 @@ def _review_branch(state: dict, rs: dict, tree: str, branch: str, args):
         "for posting as a PR comment: one bullet per finding giving file:line, "
         "what is wrong, how it fails, and your confidence, followed by a short "
         "list of what you checked and found clean. Do not reply with only a "
-        "one-line verdict. Wrap every line, bullets included, at 80 characters.\n"
+        "one-line verdict. Wrap every line, bullets included, at 80 characters.\n\n"
+        "End the message with a fenced code block tagged `json` holding one object with two "
+        "keys. \"summary\": one or two sentences giving the overall verdict. \"findings\": an "
+        "array with one object per bullet, in the same order, each {\"finding\": \"<what is "
+        "wrong and how it fails, one or two sentences>\", \"file\": \"<path>\", \"line\": "
+        "<number or null>, \"severity\": \"<one word: bug, regression, missing-test, style "
+        "or question>\"}"
+        + (", or, for a recorded finding, {\"id\": \"<id>\", \"status\": \"open\" or "
+           "\"fixed\", \"notes\": \"<short reason>\"}" if recorded else "")
+        + ". Use an empty array when there are no findings. Put nothing after the block.\n"
     )
 
     # Run from the repo root so claude also picks up CLAUDE.md on its own,
@@ -1450,90 +1636,334 @@ def _review_branch(state: dict, rs: dict, tree: str, branch: str, args):
     review_text = progress.review_text().strip()
     if not review_text:
         die("claude returned an empty review")
-    print(review_text)
+    markdown, parsed = split_findings_block(review_text)
+    print(markdown)
 
-    if entry is not None:
-        entry["last_review"] = review_text
-        save_state(state)
-    else:
+    if entry is None:
         print(
             f"pr: warning: branch {branch} is not tracked; review not stored "
             "(run `pr branch` or `pr create` first)",
             file=sys.stderr,
         )
+        return
+    if parsed is None:
+        print(
+            "pr: warning: the review has no findings block, so no findings were recorded; "
+            "add them with `pr findings add` or run the review again",
+            file=sys.stderr,
+        )
+    with locked_state() as state:
+        current = tree_state(state, tree)["branches"].get(branch)
+        if current is None:
+            die(f"branch {branch} was untracked while the review ran; review not stored")
+        current["last_review"] = markdown
+        review_block(current)["reviewed_head"] = _origin_head(branch)
+        if parsed is not None:
+            for warning in apply_review_findings(branch, current, parsed):
+                print(f"pr: warning: {warning}", file=sys.stderr)
+            n_open = len(open_findings(current))
+            print(f"recorded {n_open} open finding(s) for {branch}; `pr findings list` shows them", file=sys.stderr)
     if args.interactive:
-        _interactive_review(tree, branch, parent, review_text)
+        _interactive_review(tree, branch, parent)
 
 
-def _interactive_prompt(branch: str, parent: str, review_text: str) -> str:
+FINDINGS_BLOCK_RE = re.compile(r"```json[^\n]*\n(.*?)```", re.S)
+
+
+def split_findings_block(text: str) -> tuple[str, dict | None]:
+    """Separate the review markdown from the trailing JSON findings block.
+
+    Returns the markdown with the block removed and the decoded object, or the
+    unchanged text and None when there is no usable block."""
+    matches = list(FINDINGS_BLOCK_RE.finditer(text))
+    if not matches:
+        return text, None
+    m = matches[-1]
+    try:
+        parsed = json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return text, None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("findings"), list):
+        return text, None
+    markdown = (text[:m.start()] + text[m.end():]).strip()
+    return markdown, parsed
+
+
+def apply_review_findings(branch: str, entry: dict, parsed: dict) -> list[str]:
+    """Record a review's findings block on the entry. Returns warnings for items it could not use.
+
+    Items carrying an id update that recorded finding's status and notes; the
+    rest become new findings. Recorded findings the review did not mention keep
+    their state. The review state is then approved or changes-requested
+    according to whether anything is still open."""
+    warnings = []
+    block = review_block(entry)
+    for item in parsed["findings"]:
+        if not isinstance(item, dict):
+            warnings.append(f"ignored malformed finding {item!r}")
+            continue
+        if item.get("id"):
+            try:
+                f = find_finding(entry, str(item["id"]))
+            except CmdError as e:
+                warnings.append(str(e))
+                continue
+            status = item.get("status")
+            if status in FINDING_STATUSES:
+                f["status"] = status
+            elif status is not None:
+                warnings.append(f"ignored unknown status {status!r} for {f['id']}")
+            if item.get("notes"):
+                f["notes"] = str(item["notes"])
+            continue
+        text = str(item.get("finding") or "").strip()
+        if not text:
+            warnings.append(f"ignored finding without text {item!r}")
+            continue
+        line = item.get("line")
+        if isinstance(line, str) and line.isdigit():
+            line = int(line)
+        elif not isinstance(line, int):
+            line = None
+        add_finding(branch, entry, text, file=item.get("file") or None, line=line,
+                    severity=item.get("severity") or None)
+    block["summary"] = str(parsed.get("summary") or "")
+    block["state"] = "changes-requested" if open_findings(entry) else "approved"
+    return warnings
+
+
+def _interactive_prompt(branch: str, parent: str, entry: dict) -> str:
     diff_cmd = f"git diff --no-ext-diff origin/{parent}"
+    block = review_block(entry)
+    listing = "\n".join(finding_line(f) for f in block["findings"])
+    summary = (block.get("summary") or "").strip()
+    summary_block = f"Review summary: {summary}\n\n" if summary else ""
     return (
-        f"I have just had branch `{branch}` reviewed against `origin/{parent}` and the findings "
-        "are listed below. I want to work through them with you one round at a time.\n\n"
-        "Keep a numbered checklist of the findings. Number them 1, 2, 3, ... once, in "
-        "the order given below, and keep those numbers for the whole session: never "
-        "renumber, switch to letters, or reuse a number. A new finding gets the next unused "
-        "number. I will refer to findings by these numbers, so they must not change.\n\n"
-        "Assume I cannot see the original review text: the terminal hides most of it. The "
-        "checklist must therefore carry enough detail for me to act on each item without "
-        "asking you for more, while using as little screen space as possible. Whenever "
-        "you list it, write exactly one line per item, with no blank lines between items "
-        "and no manual wrapping at 80 columns or anywhere else (the terminal wraps long "
-        "lines itself): the number, a short parenthesised reminder (file or symbol plus a "
-        "few words), the state, and then, for an item that is still open, a colon and its "
-        "explanation in one or two sentences on the same line: file and line, what is "
-        "wrong and how it fails, your confidence. No labels, sub-bullets or headings. A "
-        "fixed or dismissed item ends after its state. For example:\n"
-        "3. (PZStateDelta stale comment) awaiting your decision: src/state.rs:120 still "
-        "lists the old field order above PZStateDelta, so a reader indexing by it picks "
-        "the wrong field; high confidence.\n"
-        "7. (parse_ts rejects Z suffix) fixed\n"
-        "Whenever we discuss a finding, or you ask me to decide something about it, repeat "
-        "that finding's explanation right there, so it sits above your question rather "
-        "than far up the scrollback.\n\n"
-        "When I ask for a summary of the findings and responses, start it with a single "
-        f"short title line such as `Review responses: {branch}`, then write it like an "
-        "email reply with the responses interleaved: for each finding, a one- or two-line "
-        "summary of the finding quoted with a `> ` prefix on each of its lines, then a "
-        "blank line, then an unquoted description of the response. The summary is for "
-        "the next reviewer, who sees only the current code, so leave out every finding "
-        "that was fixed, however it was fixed. Include only what was not fixed: "
-        "deliberately left as is (and why), deferred to a follow-up, or still open. If "
-        "nothing qualifies, say so in one line under the title. For example:\n"
+        f"I have just had branch `{branch}` reviewed against `origin/{parent}`. The findings are "
+        f"recorded by the `pr` tool, each under a fixed id of the form `{branch}:001`, and are "
+        "listed below. I want to work through them with you one round at a time.\n\n"
+        "The recorded findings are the single source of truth, and the `pr findings` commands "
+        "are how you read and change them:\n"
+        "- `pr findings list [--status open|fixed|dismissed] [--json]`: list the findings, one "
+        "line each; `--json` prints the full records with the summary and state.\n"
+        "- `pr findings add [--file F] [--line N] [--severity S] \"<what is wrong and how it "
+        "fails>\"`: record a new finding; it prints the new id.\n"
+        "- `pr findings update <id> [--status open|fixed|dismissed] [--notes \"<text>\"] "
+        "[--finding \"<text>\"] [--file F] [--line N]`: change a finding.\n"
+        "- `pr findings remove <id>`: delete a finding. Only for duplicates and mistakes; a "
+        "finding we decide to leave as it is becomes `dismissed` with a note saying why, never "
+        "removed.\n"
+        "- `pr findings summary --set \"<text>\"` and `pr findings state --set "
+        "approved|changes-requested`: record the summary and the overall state.\n"
+        "Record every change the moment we agree on it, so the recorded state never lags the "
+        "conversation. Notes are one short sentence: what fixed a finding, or why it was "
+        "dismissed. Never change an id. Refer to findings by id; when I give just a number, I "
+        "mean the finding with that number.\n\n"
+        "Assume I cannot see the original review text: the terminal hides most of it. Whenever "
+        "you show the list, write exactly one line per item, with no blank lines between items "
+        "and no manual wrapping at 80 columns or anywhere else (the terminal wraps long lines "
+        "itself): the id, a short parenthesised reminder (file or symbol plus a few words), the "
+        "state, and then, for an item that is still open, a colon and its explanation in one or "
+        "two sentences on the same line: file and line, what is wrong and how it fails, your "
+        "confidence. No labels, sub-bullets or headings. A fixed or dismissed item ends after "
+        "its state. For example:\n"
+        f"{branch}:003 (PZStateDelta stale comment) awaiting your decision: src/state.rs:120 still "
+        "lists the old field order above PZStateDelta, so a reader indexing by it picks the wrong "
+        "field; high confidence.\n"
+        f"{branch}:007 (parse_ts rejects Z suffix) fixed\n"
+        "Whenever we discuss a finding, or you ask me to decide something about it, repeat that "
+        "finding's explanation right there, so it sits above your question rather than far up "
+        "the scrollback.\n\n"
+        "Keep me moving: what I am waiting for is always the next open finding. Show it, with "
+        "its explanation, before anything else, and put every other piece of work in the "
+        "background: run the diff re-read, the verification of fixes and the search for new "
+        "bugs as background subagents or background commands rather than inline, then show the "
+        "next open finding at once. When a background check finishes, report its result in one "
+        "line, record the outcome with `pr findings update` or `pr findings add`, and carry on "
+        "with whatever we are discussing. Only wait for a check inline when I ask about that "
+        "specific finding.\n\n"
+        "When I ask for a summary of the findings and responses, start it with a single short "
+        f"title line such as `Review responses: {branch}`, then write it like an email reply "
+        "with the responses interleaved: for each finding, a one- or two-line summary of the "
+        "finding quoted with a `> ` prefix on each of its lines, then a blank line, then an "
+        "unquoted description of the response. The summary is for the next reviewer, who sees "
+        "only the current code, so leave out every finding that was fixed, however it was "
+        "fixed. Include only what was not fixed: deliberately left as is (and why), deferred to "
+        "a follow-up, or still open. If nothing qualifies, say so in one line under the title. "
+        "For example:\n"
         f"Review responses: {branch}\n\n"
-        "> 3. (PZStateDelta stale comment) The comment above PZStateDelta still describes "
-        "the old field order.\n\n"
-        "Not changed: the struct is replaced in the next PR, which rewrites the comment "
-        "with it.\n\n"
-        "Keep the numbers from the checklist and do not add any other headings. In this "
-        "summary, do not wrap or break lines: each quoted summary and each response is "
-        "one line, however long, broken only by the blank lines shown. After writing the "
-        "summary, also copy exactly that text to the clipboard by piping it to `pbcopy`, "
-        "and say that you have done so.\n\n"
+        f"> {branch}:003 (PZStateDelta stale comment) The comment above PZStateDelta still "
+        "describes the old field order.\n\n"
+        "Not changed: the struct is replaced in the next PR, which rewrites the comment with "
+        "it.\n\n"
+        "Keep the ids and do not add any other headings. In this summary, do not wrap or break "
+        "lines: each quoted summary and each response is one line, however long, broken only by "
+        "the blank lines shown. After writing the summary, record exactly that text with "
+        "`pr findings summary --set`, copy it to the clipboard by piping it to `pbcopy`, and say "
+        "that you have done both.\n\n"
         "Each round I will fix or answer some of the findings myself and then ask you to "
-        "re-check. When I do:\n"
+        "re-check. When I do, start the checks below in the background and show me the next "
+        "open finding while they run:\n"
         f"1. Re-read the current changes with `{diff_cmd}` (uncommitted edits included) and "
-        "verify each fix against the actual code, not my description of it. Tick a finding "
-        "off only when the fix is correct and complete; otherwise say what is still wrong.\n"
-        "2. Where I answered a finding instead of fixing it, judge the answer and tick it off "
-        "only if it holds.\n"
-        "3. Look for new bugs the fixes may have introduced, and add any to the list.\n"
-        "4. Finish with the remaining checklist in the format above.\n\n"
-        "Repeat until nothing is left. Do not edit files unless I ask you to.\n\n"
-        "Start by showing the checklist and asking what I have done so far.\n\n"
-        f"Findings:\n{review_text}\n"
+        "verify each fix against the actual code, not my description of it. Tick a finding off "
+        "only when the fix is correct and complete, recording it with `pr findings update <id> "
+        "--status fixed`; otherwise say what is still wrong.\n"
+        "2. Where I answered a finding instead of fixing it, judge the answer and, only if it "
+        "holds, record it with `pr findings update <id> --status dismissed --notes \"<why>\"`.\n"
+        "3. Look for new bugs the fixes may have introduced, and record any with "
+        "`pr findings add`.\n"
+        "4. When the checks are done, finish with the remaining list in the format above.\n\n"
+        "Repeat until nothing is left. When no finding is open, run `pr findings state --set "
+        "approved`; if we stop with findings still open, run `pr findings state --set "
+        "changes-requested`. Do not edit files unless I ask you to.\n\n"
+        "Start by showing the list, then the first open finding with its explanation, and ask "
+        "what I have done so far.\n\n"
+        f"{summary_block}"
+        f"Findings:\n{listing}\n"
     )
 
 
-def _interactive_review(tree: str, branch: str, parent: str, review_text: str):
+def _interactive_review(tree: str, branch: str, parent: str):
     """Replace this process with an interactive claude session that works through the findings."""
+    with locked_state() as state:
+        entry = tree_state(state, tree)["branches"].get(branch)
+        if entry is None:
+            die(f"branch {branch} is not tracked")
+        if not (entry.get("review") or {}).get("findings"):
+            die(f"no findings recorded for branch {branch}; run `pr review` first "
+                "(or `pr findings import` for a review stored by an older pr)")
+        if not open_findings(entry):
+            print(f"no open findings for branch {branch}; nothing to work through", file=sys.stderr)
+            return
+        review_block(entry)["state"] = "in-progress"
+        reviewed = review_block(entry).get("reviewed_head")
+        prompt = _interactive_prompt(branch, parent, entry)
     git("fetch", "--quiet", "origin", parent, capture=False)
+    git("fetch", "--quiet", "origin", branch, capture=False, check=False)
+    head = _origin_head(branch)
+    if reviewed and head and reviewed != head:
+        print(
+            f"pr: note: origin/{branch} has moved since the review ({reviewed[:7]} to {head[:7]}); "
+            "the recorded findings may be stale",
+            file=sys.stderr,
+        )
     print(f"starting interactive session for branch {branch} (base origin/{parent})", file=sys.stderr)
     os.chdir(tree)
     try:
-        os.execvp("claude", ["claude", "--name", f"review {branch}", _interactive_prompt(branch, parent, review_text)])
+        os.execvp("claude", ["claude", "--name", f"review {branch}", prompt])
     except FileNotFoundError:
         die("claude not found on PATH")
+
+
+def _tracked_entry(state: dict, tree: str, branch: str) -> dict:
+    entry = tree_state(state, tree)["branches"].get(branch)
+    if entry is None:
+        die(f"branch {branch} is not tracked")
+    return entry
+
+
+BULLET_RE = re.compile(r"^(?:[-*]|\d+\.)\s+")
+LOCATION_RE = re.compile(r"^`?([^\s`:]+):(\d+)`?[\s:,.-]*")
+
+
+def findings_from_review_text(text: str) -> list[dict]:
+    """Best-effort split of a stored markdown review into findings: one per top-level
+    bullet, stopping at the line that introduces what was checked and found clean."""
+    items: list[dict] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if BULLET_RE.match(line):
+            body = BULLET_RE.sub("", line).strip()
+            item = {"finding": body}
+            m = LOCATION_RE.match(body)
+            if m:
+                item = {"finding": body[m.end():].strip() or body, "file": m.group(1), "line": int(m.group(2))}
+            items.append(item)
+        elif line[0].isspace() and items:
+            items[-1]["finding"] += " " + line.strip()
+        elif re.search(r"clean", line, re.I):
+            break
+    return items
+
+
+def cmd_findings(args):
+    tree = current_tree()
+    action = args.findings_cmd
+    if action in ("update", "remove"):
+        branch, _ = parse_finding_id(args.id)
+    else:
+        branch = args.branch or current_branch()
+
+    if action == "list":
+        entry = _tracked_entry(load_state(), tree, branch)
+        block = review_block(entry)
+        if args.json:
+            print(json.dumps(block, indent=2))
+            return
+        findings = [f for f in block["findings"] if args.status is None or f["status"] == args.status]
+        if not findings:
+            print(f"no {args.status + ' ' if args.status else ''}findings for {branch}")
+            return
+        for f in findings:
+            print(finding_line(f))
+        return
+
+    if action == "summary" and args.set is None:
+        print(review_block(_tracked_entry(load_state(), tree, branch))["summary"] or "")
+        return
+    if action == "state" and args.set is None:
+        print(review_block(_tracked_entry(load_state(), tree, branch))["state"] or "none")
+        return
+
+    with locked_state() as state:
+        entry = _tracked_entry(state, tree, branch)
+        if action == "add":
+            record = add_finding(branch, entry, args.finding.strip(), file=args.file, line=args.line,
+                                 severity=args.severity, notes=args.notes)
+            block = review_block(entry)
+            # A new open finding ends an approval; an in-progress session stays in progress.
+            if block["state"] in (None, "approved"):
+                block["state"] = "changes-requested"
+            print(finding_line(record))
+        elif action == "update":
+            f = find_finding(entry, args.id)
+            if args.status is not None:
+                f["status"] = args.status
+            if args.notes is not None:
+                f["notes"] = args.notes
+            if args.finding is not None:
+                f["finding"] = args.finding.strip()
+            if args.file is not None:
+                f["file"] = args.file
+            if args.line is not None:
+                f["line"] = args.line
+            if args.severity is not None:
+                f["severity"] = args.severity
+            print(finding_line(f))
+        elif action == "remove":
+            f = find_finding(entry, args.id)
+            review_block(entry)["findings"].remove(f)
+            print(f"removed {args.id}")
+        elif action == "summary":
+            review_block(entry)["summary"] = args.set
+            print(f"summary recorded for {branch}")
+        elif action == "state":
+            review_block(entry)["state"] = args.set
+            print(f"review state for {branch}: {args.set}")
+        elif action == "import":
+            block = review_block(entry)
+            if block["findings"]:
+                die(f"branch {branch} already has findings; nothing imported")
+            text = (entry.get("last_review") or "").strip()
+            if not text:
+                die(f"no stored review for branch {branch}")
+            for item in findings_from_review_text(text):
+                print(finding_line(add_finding(branch, entry, **item)))
+            if not block["findings"]:
+                die("no findings recognised in the stored review")
+            block["state"] = "changes-requested"
+            print(f"imported {len(block['findings'])} finding(s); check them with `pr findings list`", file=sys.stderr)
 
 
 def cmd_post_review(args):
@@ -1844,7 +2274,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("review", help="run claude's code-review skill (read-only) over each branch's server diff vs its parent")
     r.add_argument("branches", nargs="*", metavar="branch", help="branches to review (defaults to current branch)")
-    r.add_argument("--show", action="store_true", help="print the last stored review instead of running a new one")
+    r.add_argument("--show", action="store_true", help="print the last stored review instead of running a new one (with -i, never run one)")
     r.add_argument("-p", "--prompt", help="extra instructions to append to the review prompt")
     r.add_argument(
         "--level",
@@ -1863,9 +2293,47 @@ def build_parser() -> argparse.ArgumentParser:
         "-i",
         "--interactive",
         action="store_true",
-        help="then open an interactive claude session to work through the findings until all are "
-        "resolved (with --show, use the stored review instead of running a new one)",
+        help="open an interactive claude session to work through the recorded findings until all are "
+        "resolved; runs a review first only when none are open",
     )
+    r.add_argument(
+        "--fresh",
+        action="store_true",
+        help="with -i, run a new review before the session even when open findings are recorded",
+    )
+
+    fd = sub.add_parser("findings", help="list and edit the findings recorded by `pr review`")
+    fsub = fd.add_subparsers(dest="findings_cmd", metavar="action")
+    fsub.required = True
+    fl = fsub.add_parser("list", help="list a branch's findings, one per line")
+    fl.add_argument("--branch", help="branch (defaults to current branch)")
+    fl.add_argument("--status", choices=FINDING_STATUSES, help="only findings with this status")
+    fl.add_argument("--json", action="store_true", help="print the whole review record as JSON")
+    fa = fsub.add_parser("add", help="record a new finding and print its id")
+    fa.add_argument("finding", help="what is wrong and how it fails")
+    fa.add_argument("--branch", help="branch (defaults to current branch)")
+    fa.add_argument("--file")
+    fa.add_argument("--line", type=int)
+    fa.add_argument("--severity", help="one word, e.g. bug, regression, missing-test, style")
+    fa.add_argument("--notes", default="")
+    fu = fsub.add_parser("update", help="change a finding's status, notes, text or location")
+    fu.add_argument("id", help="finding id, e.g. my-branch:003")
+    fu.add_argument("--status", choices=FINDING_STATUSES)
+    fu.add_argument("--notes")
+    fu.add_argument("--finding", help="replacement text")
+    fu.add_argument("--file")
+    fu.add_argument("--line", type=int)
+    fu.add_argument("--severity")
+    fr = fsub.add_parser("remove", help="delete a finding (for duplicates and mistakes; dismiss findings that were considered and left)")
+    fr.add_argument("id", help="finding id, e.g. my-branch:003")
+    fs = fsub.add_parser("summary", help="print the review summary, or set it with --set")
+    fs.add_argument("--branch", help="branch (defaults to current branch)")
+    fs.add_argument("--set", metavar="TEXT")
+    fst = fsub.add_parser("state", help="print the review state, or set it with --set")
+    fst.add_argument("--branch", help="branch (defaults to current branch)")
+    fst.add_argument("--set", choices=REVIEW_STATES)
+    fi = fsub.add_parser("import", help="seed findings from a review stored by an older pr (one per bullet)")
+    fi.add_argument("--branch", help="branch (defaults to current branch)")
 
     pr_post = sub.add_parser("post-review", help="post a branch's stored review as a PR comment")
     pr_post.add_argument("branch", nargs="?", help="branch whose stored review to post (defaults to current branch)")
@@ -1914,6 +2382,7 @@ def main(argv: list[str] | None = None):
         "checkout": cmd_checkout,
         "update": cmd_update,
         "review": cmd_review,
+        "findings": cmd_findings,
         "post-review": cmd_post_review,
         "ready": cmd_ready,
         "draft": cmd_draft,

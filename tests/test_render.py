@@ -144,3 +144,37 @@ def test_render_ci_none_shows_no_icon():
     assert "✓" not in lines[1]
     assert "✗" not in lines[1]
     assert "?" not in lines[1]
+
+
+def _reviewed(entry, state, findings, head="abc"):
+    return {**entry, "review": {"state": state, "reviewed_head": head, "summary": "", "findings": findings}}
+
+
+def test_review_cell_counts_open_findings_and_staleness():
+    findings = [{"id": "a:001", "status": "open"}, {"id": "a:002", "status": "fixed"}, {"id": "a:003", "status": "open"}]
+    e = _reviewed(make_entry(pr_num=1), "changes-requested", findings)
+    assert pr.review_cell(e, "abc") == "2 open"
+    assert pr.review_cell(e, "def") == "2 open (stale)"
+    assert pr.review_cell(e, None) == "2 open"
+    assert pr.review_cell(_reviewed(make_entry(pr_num=1), "approved", []), "abc") == "approved"
+    assert pr.review_cell(_reviewed(make_entry(pr_num=1), "in-progress", findings), "abc") == "wip 2 open"
+    assert pr.review_cell(make_entry(pr_num=1), "abc") == ""
+    assert pr.review_cell(_reviewed(make_entry(pr_num=1), None, []), "abc") == ""
+    assert pr.review_cell(_reviewed(make_entry(pr_num=1), None, findings[:1]), "abc") == "1 open"
+
+
+def test_render_review_column_before_title():
+    visible = {
+        "a": {**_reviewed(make_entry(pr_num=1, dep=None), "approved", []), "title": "feat: a"},
+        "b": {**make_entry(pr_num=2, dep=None), "title": "feat: b"},
+    }
+    lines = pr.render_tree(visible, "main", fake_rebase, head_fn=lambda name: "zzz")
+    assert "approved (stale)" in lines[1] and lines[1].endswith("feat: a")
+    assert lines[2].endswith("feat: b")
+    assert lines[1].index("feat: a") == lines[2].index("feat: b")
+
+
+def test_render_without_reviews_adds_no_column():
+    visible = {"a": {**make_entry(pr_num=1, dep=None), "title": "t"}}
+    lines = pr.render_tree(visible, "main", fake_rebase, head_fn=lambda name: "zzz")
+    assert lines[1].endswith("ok  t")

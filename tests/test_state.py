@@ -1,4 +1,8 @@
+import fcntl
 import json
+import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -58,3 +62,47 @@ def test_tree_state_isolates_trees(tmp_state):
     assert "foo" in again["trees"]["/work/x"]["branches"]
     assert "bar" in again["trees"]["/work/y"]["branches"]
     assert "foo" not in again["trees"]["/work/y"]["branches"]
+
+
+def test_locked_state_serialises_writers(tmp_state):
+    order = []
+
+    def holder():
+        with pr.locked_state() as s:
+            order.append("a-start")
+            s["trees"]["/a"] = {"branches": {}}
+            time.sleep(0.3)
+            order.append("a-end")
+
+    t = threading.Thread(target=holder)
+    t.start()
+    time.sleep(0.1)
+    with pr.locked_state() as s:
+        order.append("b")
+        assert "/a" in s["trees"]
+        s["trees"]["/b"] = {"branches": {}}
+    t.join()
+
+    assert order == ["a-start", "a-end", "b"]
+    assert set(pr.load_state()["trees"]) == {"/a", "/b"}
+
+
+def test_locked_state_times_out_when_held(tmp_state, monkeypatch):
+    monkeypatch.setattr(pr, "STATE_LOCK_TIMEOUT", 0.2)
+    lock_path = tmp_state.with_suffix(".json.lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(pr.CmdError, match="timed out waiting for lock"):
+            with pr.locked_state():
+                pass
+    finally:
+        os.close(fd)
+
+
+def test_locked_state_does_not_save_on_error(tmp_state):
+    with pytest.raises(RuntimeError):
+        with pr.locked_state() as s:
+            s["trees"]["/x"] = {"branches": {}}
+            raise RuntimeError("boom")
+    assert pr.load_state()["trees"] == {}
